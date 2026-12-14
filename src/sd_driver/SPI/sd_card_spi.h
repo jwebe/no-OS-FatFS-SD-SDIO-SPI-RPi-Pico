@@ -45,6 +45,20 @@ void sd_spi_abort_clear(void);
 block_dev_err_t sd_spi_abort_write(sd_card_t *sd_card_p, uint32_t busy_deadline_us32, uint32_t *next_sector_p,
                                    bool *sequence_open_p);
 
+/* bienenlogger patch: read the 512-bit SD Status register with ACMD13 (SD Physical Layer Simplified Specification
+ * V6.00, 4.10.2 Table 4-44; SPI response R2, Table 7-4). The 64 bytes are stored as sent by the card (bits 511:504
+ * first). An open multiple block write is stopped first. */
+block_dev_err_t sd_spi_read_sd_status(sd_card_t *sd_card_p, uint8_t sd_status[64]);
+
+/* bienenlogger patch: internal retries, counted since power-up (never reset, wrap after 2^32).
+ * write: write_blocks() repeated a multiple block write after a write error (after Stop Tran and ACMD22).
+ * command: a command was sent again because the card did not respond. */
+typedef struct {
+    uint32_t write;
+    uint32_t command;
+} sd_spi_retries_t;
+void sd_spi_get_retries(sd_spi_retries_t *retries_p);
+
 #ifdef __cplusplus
 }
 #endif

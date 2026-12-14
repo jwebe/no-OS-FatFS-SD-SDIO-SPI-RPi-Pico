@@ -198,6 +198,14 @@
 #define SD_CRC_ENABLED 1
 #endif
 
+/* bienenlogger patch: retry counters, see sd_card_spi.h */
+static volatile uint32_t retries_write, retries_command;
+
+void sd_spi_get_retries(sd_spi_retries_t *retries_p) {
+    retries_p->write = retries_write;
+    retries_p->command = retries_command;
+}
+
 /* bienenlogger patch: emergency abort, see sd_card_spi.h */
 static volatile bool abort_requested;
 static volatile uint32_t abort_deadline_us32;
@@ -583,6 +591,7 @@ static block_dev_err_t sd_cmd(sd_card_t *sd_card_p, const cmdSupported cmd, uint
         }
     }
     for (unsigned i = 0; i < sd_timeouts.sd_command_retries; i++) {
+        if (i) ++retries_command;  // bienenlogger: count re-sends after "no response"
         // Send CMD55 for APP command first
         if (isAcmd) {
             response = sd_cmd_spi(sd_card_p, CMD55_APP_CMD, 0x0);
@@ -650,7 +659,7 @@ static block_dev_err_t sd_cmd(sd_card_t *sd_card_p, const cmdSupported cmd, uint
         case CMD38_ERASE:
             sd_wait_ready(sd_card_p, sd_timeouts.sd_command);
             break;
-        case CMD13_SEND_STATUS:  // Response R2
+        case CMD13_SEND_STATUS:  // Response R2 (also ACMD13_SD_STATUS: same value 13, also R2, Table 7-4)
             response <<= 8;
             response |= sd_spi_read(sd_card_p);
             if (response) status = chk_CMD13_response(response);
@@ -1295,7 +1304,10 @@ static block_dev_err_t sd_write_blocks(sd_card_t *sd_card_p, uint8_t const buffe
         // If writing multiple blocks, retry the operation until it succeeds or reaches the maximum number of retries
         unsigned retries = sd_timeouts.sd_command_retries;
         do {
-            if (retries < sd_timeouts.sd_command_retries) DBG_PRINTF("Retrying\n");
+            if (retries < sd_timeouts.sd_command_retries) {
+                DBG_PRINTF("Retrying\n");
+                ++retries_write;  // bienenlogger: count repeated multiple block writes
+            }
             status = in_sd_write_blocks(sd_card_p, &buffer, &data_address, &num_wrt_blks);
             if (SD_BLOCK_DEVICE_ERROR_WRITE == status)
                 DBG_PRINTF("%s status=0x%x data_address=%lu num_wrt_blks=%lu\n", sd_get_drive_prefix(sd_card_p), status, data_address, num_wrt_blks);
@@ -1734,6 +1746,20 @@ static void sd_deinit(sd_card_t *sd_card_p) {
  *
  * @param sd_card_p Pointer to the sd_card_t structure to be initialized.
  */
+/* bienenlogger patch: SD Status (ACMD13), see sd_card_spi.h */
+block_dev_err_t sd_spi_read_sd_status(sd_card_t *sd_card_p, uint8_t sd_status[64]) {
+    if (NULL == sd_card_p || NULL == sd_status) return SD_BLOCK_DEVICE_ERROR_PARAMETER;
+    if (sd_card_p->state.m_Status & (STA_NOINIT | STA_NODISK)) return SD_BLOCK_DEVICE_ERROR_NO_INIT;
+    sd_acquire(sd_card_p);
+    block_dev_err_t status = SD_BLOCK_DEVICE_ERROR_NONE;
+    if (sd_card_p->spi_if_p->state.ongoing_mlt_blk_wrt) status = stop_wr_tran(sd_card_p);
+    // CMD55 + CMD13, response R2; then one data block of 512 bits with Start Block token and CRC16 (4.10.2)
+    if (SD_BLOCK_DEVICE_ERROR_NONE == status) status = sd_cmd(sd_card_p, ACMD13_SD_STATUS, 0, true, NULL);
+    if (SD_BLOCK_DEVICE_ERROR_NONE == status) status = read_bytes(sd_card_p, sd_status, 64);
+    sd_release(sd_card_p);
+    return status;
+}
+
 /* bienenlogger patch: finish the card access after an abort request, entirely from SRAM.
  * SD Physical Layer Simplified Specification V6.00, 7.2.4 (p. 213/214) and Figure 7-7: in a multiple block write
  * the Stop Tran token (0xFD, 7.3.3.2, p. 228) replaces the Start Block token of the next block, i.e. it is sent

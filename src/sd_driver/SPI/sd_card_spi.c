@@ -198,6 +198,23 @@
 #define SD_CRC_ENABLED 1
 #endif
 
+/* bienenlogger patch: emergency abort, see sd_card_spi.h */
+static volatile bool abort_requested;
+static volatile uint32_t abort_deadline_us32;
+
+void __not_in_flash_func(sd_spi_abort_request)(uint32_t deadline_us32) {
+    abort_deadline_us32 = deadline_us32;
+    __dmb();  // deadline visible to the other core before the flag
+    abort_requested = true;
+}
+bool __not_in_flash_func(sd_spi_abort_requested)(void) { return abort_requested; }
+void __not_in_flash_func(sd_spi_abort_clear)(void) { abort_requested = false; }
+
+// true once an abort is pending and its deadline has passed
+static inline bool abort_deadline_passed(void) {
+    return abort_requested && (int32_t)(time_us_32() - abort_deadline_us32) >= 0;
+}
+
 #if SD_CRC_ENABLED
 static bool crc_on = true;
 #else
@@ -363,7 +380,7 @@ static bool sd_wait_ready(sd_card_t *sd_card_p, uint32_t timeout) {
     uint32_t start = millis();
     do {
         resp = sd_spi_write_read(sd_card_p, 0xFF);
-    } while (resp != 0xFF && millis() - start < timeout);
+    } while (resp != 0xFF && millis() - start < timeout && !abort_deadline_passed());
     /* Checking for 0xFF provides a little extra margin to 
     make sure that DO has gone high and stayed there.
     (the alternative is to accept the first non-zero byte) */
@@ -1064,11 +1081,22 @@ static block_dev_err_t send_all_blocks(sd_card_t *sd_card_p, const uint8_t *buff
 {
     block_dev_err_t status;
     do {
+        if (abort_requested) {  // bienenlogger: no new sector after an abort request
+            status = SD_BLOCK_DEVICE_ERROR_ABORTED;
+            break;
+        }
         status = send_block(sd_card_p, *buffer_p, SPI_START_BLK_MUL_WRITE, sd_block_size);
         if (SD_BLOCK_DEVICE_ERROR_NONE != status) break;
         *buffer_p += sd_block_size;
         ++*data_address_p;
     } while (--*num_wrt_blks_p);
+    if (abort_requested && SD_BLOCK_DEVICE_ERROR_NONE != status) {
+        /* bienenlogger: leave the sequence open for sd_spi_abort_write(); no Stop Tran, no ACMD22 here.
+           A sector whose transfer failed during the abort is not counted as written. */
+        sd_card_p->spi_if_p->state.cont_sector_wrt = *data_address_p;
+        sd_card_p->spi_if_p->state.ongoing_mlt_blk_wrt = true;
+        return SD_BLOCK_DEVICE_ERROR_ABORTED;
+    }
     if (SD_BLOCK_DEVICE_ERROR_NONE == status) {
         myASSERT(!*num_wrt_blks_p);
         sd_card_p->spi_if_p->state.cont_sector_wrt = *data_address_p;
@@ -1706,6 +1734,60 @@ static void sd_deinit(sd_card_t *sd_card_p) {
  *
  * @param sd_card_p Pointer to the sd_card_t structure to be initialized.
  */
+/* bienenlogger patch: finish the card access after an abort request, entirely from SRAM.
+ * SD Physical Layer Simplified Specification V6.00, 7.2.4 (p. 213/214) and Figure 7-7: in a multiple block write
+ * the Stop Tran token (0xFD, 7.3.3.2, p. 228) replaces the Start Block token of the next block, i.e. it is sent
+ * after the busy signal of the last sector has ended; the card then signals busy again. The gap between Stop Tran
+ * and the start of busy is not specified in the Simplified Specification (7.5 "SPI Bus Timing Diagrams" is
+ * blank), so 0xFF right after 0xFD does not mean "ready": up to ABORT_BUSY_GAP_BYTES bytes are clocked while
+ * waiting for busy to start. Deselecting the card during busy does not stop the programming (p. 214).
+ * Only inline SPI/GPIO/timer accessors and spi_write_read_blocking() (in SRAM in the Pico SDK) are used. */
+#define ABORT_BUSY_GAP_BYTES 64u  // 64 x 8 clocks = 80 us at 6.4 MHz
+
+static __force_inline uint8_t abort_xfer(spi_inst_t *spi, uint8_t out) {  // always inlined into the SRAM functions
+    uint8_t in = 0xFF;
+    spi_write_read_blocking(spi, &out, &in, 1);
+    return in;
+}
+
+// Clock 0xFF until the card releases DataOut (0xFF); false if the deadline passes first
+static bool __not_in_flash_func(abort_wait_not_busy)(spi_inst_t *spi, uint32_t deadline_us32) {
+    while (abort_xfer(spi, 0xFF) != 0xFF) {
+        if ((int32_t)(time_us_32() - deadline_us32) >= 0) return false;
+    }
+    return true;
+}
+
+block_dev_err_t __not_in_flash_func(sd_spi_abort_write)(sd_card_t *sd_card_p, uint32_t busy_deadline_us32,
+                                                         uint32_t *next_sector_p, bool *sequence_open_p) {
+    sd_spi_if_state_t *const st = &sd_card_p->spi_if_p->state;
+    spi_inst_t *const spi = sd_card_p->spi_if_p->spi->hw_inst;
+    const uint cs = sd_card_p->spi_if_p->ss_gpio;
+    const bool open = st->ongoing_mlt_blk_wrt;
+    if (next_sector_p) *next_sector_p = st->cont_sector_wrt;
+    if (sequence_open_p) *sequence_open_p = open;
+
+    gpio_put(cs, 0);  // select (no mutex, see sd_card_spi.h)
+    abort_xfer(spi, 0xFF);
+    // 1. the last sector (or a single block write) may still be programming
+    bool ok = abort_wait_not_busy(spi, busy_deadline_us32);
+    if (ok && open) {
+        // 2. Stop Tran instead of the next Start Block token
+        abort_xfer(spi, SPI_STOP_TRAN);
+        // 3. wait for busy to start (unspecified gap), then for it to end
+        bool busy = false;
+        for (uint32_t i = 0; i < ABORT_BUSY_GAP_BYTES && !busy; i++) busy = abort_xfer(spi, 0xFF) != 0xFF;
+        if (busy) ok = abort_wait_not_busy(spi, busy_deadline_us32);
+    }
+    if (ok) {
+        st->ongoing_mlt_blk_wrt = false;
+        st->n_wrt_blks_reqd = 0;
+    }
+    gpio_put(cs, 1);  // deselect; one more byte so the card releases DataOut (see sd_spi_deselect)
+    abort_xfer(spi, 0xFF);
+    return ok ? SD_BLOCK_DEVICE_ERROR_NONE : SD_BLOCK_DEVICE_ERROR_NO_RESPONSE;
+}
+
 void sd_spi_ctor(sd_card_t *sd_card_p) {
     sd_card_p->write_blocks = sd_write_blocks;
     sd_card_p->read_blocks = sd_read_blocks;

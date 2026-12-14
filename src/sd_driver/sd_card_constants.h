@@ -34,7 +34,8 @@ typedef enum {
     SD_BLOCK_DEVICE_ERROR_NO_RESPONSE = 1 << 7,     /*!< No response from device */
     SD_BLOCK_DEVICE_ERROR_CRC = 1 << 8,             /*!< CRC error */
     SD_BLOCK_DEVICE_ERROR_ERASE = 1 << 9,           /*!< Erase error: reset/sequence */
-    SD_BLOCK_DEVICE_ERROR_WRITE = 1 << 10           /*!< Write error: !SPI_DATA_ACCEPTED */
+    SD_BLOCK_DEVICE_ERROR_WRITE = 1 << 10,          /*!< Write error: !SPI_DATA_ACCEPTED */
+    SD_BLOCK_DEVICE_ERROR_ABORTED = 1 << 11         /*!< bienenlogger: write aborted by sd_spi_abort_request() */
 } block_dev_err_t;
 
 /** Represents the different SD/MMC card types  */
